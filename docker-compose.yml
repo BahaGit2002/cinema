@@ -1,0 +1,112 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: teacinema
+      POSTGRES_USER: teacinema
+      POSTGRES_PASSWORD: teacinema
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U teacinema -d teacinema"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    image: minio/minio:RELEASE.2025-04-22T22-12-26Z
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: teacinema
+      MINIO_ROOT_PASSWORD: teacinema-secret
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-04-16T18-13-26Z
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >
+        mc alias set local http://minio:9000 teacinema teacinema-secret &&
+        mc mb --ignore-existing local/teacinema-media &&
+        mc cp --recursive /seed/ local/teacinema-media/
+    volumes:
+      - ./backend/static/media:/seed:ro
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  media-service:
+    build:
+      context: ./media-service
+      dockerfile: Dockerfile
+    ports:
+      - "4200:4200"
+      - "50059:50059"
+    environment:
+      APP_ENV: development
+      HTTP_PORT: 4200
+      HTTP_HOST: localhost:4200
+      GRPC_PORT: 50059
+      GRPC_HOST: media-service
+      S3_DRIVER: s3
+      S3_BUCKET: teacinema-media
+      S3_REGION: us-east-1
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: teacinema
+      S3_SECRET_KEY: teacinema-secret
+      S3_PUBLIC_URL: http://localhost:4200
+      LOG_LEVEL: debug
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    ports:
+      - "4000:8000"
+    environment:
+      JWT_SECRET: teacinema-dev-secret
+      CORS_ORIGINS: http://localhost:3000
+      FRONTEND_URL: http://localhost:3000
+      API_PUBLIC_BASE: http://localhost:4000
+      DATABASE_URL: postgresql://teacinema:teacinema@postgres:5432/teacinema
+      MEDIA_SERVICE_GRPC_URL: media-service:50059
+      MEDIA_SERVICE_PUBLIC_URL: http://localhost:4200
+    depends_on:
+      postgres:
+        condition: service_healthy
+      media-service:
+        condition: service_started
+
+  web:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:4000
+        NEXT_PUBLIC_MEDIA_URL: http://localhost:4200/
+    ports:
+      - "3000:3000"
+    environment:
+      API_URL: http://api:8000
+      NEXT_PUBLIC_API_URL: http://localhost:4000
+      NEXT_PUBLIC_MEDIA_URL: http://localhost:4200/
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  minio_data:
